@@ -27,7 +27,6 @@ final class GalleryViewModel: ObservableObject {
 
     private var cursor: String?
     private var hasMore = false
-    private var currentName = ""
 
     func search(username: String) async {
         let name = username.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "@", with: "")
@@ -38,7 +37,6 @@ final class GalleryViewModel: ObservableObject {
         items = []
         cursor = nil
         hasMore = false
-        currentName = name
         do {
             let fetchedUser = try await XClient.fetchUser(screenName: name)
             user = fetchedUser
@@ -87,17 +85,122 @@ final class GalleryViewModel: ObservableObject {
     }
 }
 
-struct GalleryView: View {
-    @StateObject private var model = GalleryViewModel()
-    @State private var username = ""
-    @State private var selected: MediaItem?
-    @FocusState private var inputFocused: Bool
+/// ビューア表示用（タップした画像のID）
+struct GallerySelection: Identifiable {
+    var id: String
+}
+
+/// ユーザーヘッダー＋画像グリッド（ギャラリータブとフォロー中タブで共用）
+struct MediaGridView: View {
+    @ObservedObject var model: GalleryViewModel
+    @State private var selection: GallerySelection?
 
     private let columns = [
         GridItem(.flexible(), spacing: 2),
         GridItem(.flexible(), spacing: 2),
         GridItem(.flexible(), spacing: 2),
     ]
+
+    var body: some View {
+        ScrollView {
+            if let user = model.user {
+                HStack(spacing: 12) {
+                    AsyncImage(url: user.avatarURL) { image in
+                        image.resizable().scaledToFill()
+                    } placeholder: {
+                        Color.gray.opacity(0.3)
+                    }
+                    .frame(width: 48, height: 48)
+                    .clipShape(Circle())
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(user.name)
+                            .font(.headline)
+                        Text("@\(user.screenName) ・ メディア \(user.mediaCount)件")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+            }
+
+            if model.items.isEmpty && !model.isLoading {
+                Text("画像が見つかりませんでした")
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 40)
+            }
+            LazyVGrid(columns: columns, spacing: 2) {
+                ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
+                    Button {
+                        selection = GallerySelection(id: item.id)
+                    } label: {
+                        AsyncImage(url: item.thumbURL) { image in
+                            image.resizable().scaledToFill()
+                        } placeholder: {
+                            Color.gray.opacity(0.25)
+                        }
+                        .frame(minWidth: 0, maxWidth: .infinity)
+                        .aspectRatio(1, contentMode: .fill)
+                        .clipped()
+                    }
+                    .buttonStyle(.plain)
+                    .onAppear {
+                        if index >= model.items.count - 6 {
+                            Task { await model.loadMore() }
+                        }
+                    }
+                }
+            }
+            if model.isLoadingMore {
+                ProgressView()
+                    .padding()
+            }
+        }
+        .alert("エラー", isPresented: Binding(
+            get: { model.errorMessage != nil },
+            set: { if !$0 { model.errorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { model.errorMessage = nil }
+        } message: {
+            Text(model.errorMessage ?? "")
+        }
+        .fullScreenCover(item: $selection) { sel in
+            MediaPagerView(items: model.items, initialId: sel.id)
+        }
+    }
+}
+
+/// フォロー中タブから開く、特定ユーザーのギャラリー画面
+struct UserGalleryScreen: View {
+    var username: String
+    @StateObject private var model = GalleryViewModel()
+
+    var body: some View {
+        Group {
+            if model.user == nil && model.errorMessage == nil {
+                VStack {
+                    Spacer()
+                    ProgressView("読み込み中…")
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                MediaGridView(model: model)
+            }
+        }
+        .navigationTitle("@\(username)")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await model.search(username: username)
+        }
+    }
+}
+
+struct GalleryView: View {
+    @StateObject private var model = GalleryViewModel()
+    @State private var username = ""
+    @FocusState private var inputFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -137,60 +240,8 @@ struct GalleryView: View {
                         Spacer()
                     }
                     .frame(maxWidth: .infinity)
-                } else if let user = model.user {
-                    ScrollView {
-                        HStack(spacing: 12) {
-                            AsyncImage(url: user.avatarURL) { image in
-                                image.resizable().scaledToFill()
-                            } placeholder: {
-                                Color.gray.opacity(0.3)
-                            }
-                            .frame(width: 48, height: 48)
-                            .clipShape(Circle())
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(user.name)
-                                    .font(.headline)
-                                Text("@\(user.screenName) ・ メディア \(user.mediaCount)件")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 8)
-
-                        if model.items.isEmpty {
-                            Text("画像が見つかりませんでした")
-                                .foregroundStyle(.secondary)
-                                .padding(.top, 40)
-                        }
-                        LazyVGrid(columns: columns, spacing: 2) {
-                            ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
-                                Button {
-                                    selected = item
-                                } label: {
-                                    AsyncImage(url: item.thumbURL) { image in
-                                        image.resizable().scaledToFill()
-                                    } placeholder: {
-                                        Color.gray.opacity(0.25)
-                                    }
-                                    .frame(minWidth: 0, maxWidth: .infinity)
-                                    .aspectRatio(1, contentMode: .fill)
-                                    .clipped()
-                                }
-                                .buttonStyle(.plain)
-                                .onAppear {
-                                    if index >= model.items.count - 6 {
-                                        Task { await model.loadMore() }
-                                    }
-                                }
-                            }
-                        }
-                        if model.isLoadingMore {
-                            ProgressView()
-                                .padding()
-                        }
-                    }
+                } else if model.user != nil {
+                    MediaGridView(model: model)
                 } else {
                     VStack(spacing: 8) {
                         Spacer()
@@ -208,102 +259,6 @@ struct GalleryView: View {
             }
             .navigationTitle("X画像ダウンローダ")
             .navigationBarTitleDisplayMode(.inline)
-            .alert("エラー", isPresented: Binding(
-                get: { model.errorMessage != nil },
-                set: { if !$0 { model.errorMessage = nil } }
-            )) {
-                Button("OK", role: .cancel) { model.errorMessage = nil }
-            } message: {
-                Text(model.errorMessage ?? "")
-            }
-            .sheet(item: $selected) { item in
-                MediaViewer(item: item)
-            }
         }
-    }
-}
-
-/// 画像ビューア（原寸表示・保存・共有）
-struct MediaViewer: View {
-    var item: MediaItem
-    @Environment(\.dismiss) private var dismiss
-    @State private var isSaving = false
-    @State private var savedMessage: String?
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                AsyncImage(url: item.origURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFit()
-                    case .failure:
-                        Image(systemName: "exclamationmark.triangle")
-                            .font(.largeTitle)
-                            .foregroundStyle(.secondary)
-                    default:
-                        ProgressView()
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.black)
-
-                VStack(spacing: 10) {
-                    if let date = item.createdAt {
-                        Text(date, style: .date)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 12) {
-                        Button {
-                            Task { await save() }
-                        } label: {
-                            Label(isSaving ? "保存中…" : "写真に保存", systemImage: "square.and.arrow.down")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(isSaving)
-                        if let url = item.origURL {
-                            ShareLink(item: url) {
-                                Label("共有", systemImage: "square.and.arrow.up")
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                        if let url = item.tweetURL {
-                            Link(destination: url) {
-                                Label("ポスト", systemImage: "link")
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
-                    if let savedMessage {
-                        Text(savedMessage)
-                            .font(.caption)
-                            .foregroundStyle(savedMessage.contains("失敗") ? .red : .green)
-                    }
-                }
-                .padding()
-            }
-            .navigationTitle("画像")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("閉じる") { dismiss() }
-                }
-            }
-        }
-    }
-
-    private func save() async {
-        guard let url = item.origURL else { return }
-        isSaving = true
-        savedMessage = nil
-        do {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            let ok = await PhotoSaver.save(data: data)
-            savedMessage = ok ? "写真ライブラリに保存しました" : "保存に失敗しました（写真へのアクセス許可を確認してください）"
-        } catch {
-            savedMessage = "保存に失敗しました：\(error.localizedDescription)"
-        }
-        isSaving = false
     }
 }

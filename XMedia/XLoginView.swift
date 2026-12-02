@@ -59,6 +59,13 @@ struct XLoginView: View {
             for cookie in cookies where cookie.domain.contains("x.com") || cookie.domain.contains("twitter.com") {
                 if cookie.name == "auth_token" { authToken = cookie.value }
                 if cookie.name == "ct0" { ct0 = cookie.value }
+                if cookie.name == "twid" {
+                    // twid は "u=<自分のユーザーID>" の形（フォロー中タブで使う）
+                    let decoded = cookie.value.removingPercentEncoding ?? cookie.value
+                    if decoded.hasPrefix("u=") {
+                        KeychainHelper.set(String(decoded.dropFirst(2)), for: "my_user_id")
+                    }
+                }
             }
             guard let authToken, let ct0 else { return }
             KeychainHelper.set(authToken, for: "auth_token")

@@ -44,6 +44,7 @@ enum XClient {
     /// GraphQLクエリID（Xのデプロイで変わることがある）
     private static let opUserByScreenName = "AMIBMjtxEEATh4z8V9GtRg/UserByScreenName"
     private static let opUserMedia = "iTSlWbsmD00dAE7Sk9xvIw/UserMedia"
+    private static let opFollowing = "eDqlbOS46zda8jDT8dEQ_Q/Following"
 
     /// UserByScreenName で使う feature フラグの上書き
     private static let userFeatures: [String: Bool] = [
@@ -182,14 +183,23 @@ enum XClient {
               let user = data["user"] as? [String: Any],
               let result = user["result"] as? [String: Any],
               (result["__typename"] as? String) == "User",
-              let restId = result["rest_id"] as? String else {
+              result["rest_id"] is String else {
             throw XClientError.userNotFound
         }
+        guard let user = parseUserObject(result) else {
+            throw XClientError.userNotFound
+        }
+        return user
+    }
+
+    /// ユーザーオブジェクト（新旧両スキーマ）を XUser に変換する
+    static func parseUserObject(_ result: [String: Any]) -> XUser? {
+        guard let restId = result["rest_id"] as? String else { return nil }
         // 現在のXは legacy が null で、項目が core / avatar / tweet_counts 等に分かれている
         let legacy = result["legacy"] as? [String: Any] ?? [:]
         let core = result["core"] as? [String: Any] ?? [:]
-        let displayName = (core["name"] as? String) ?? (legacy["name"] as? String) ?? name
-        let resolvedScreenName = (core["screen_name"] as? String) ?? (legacy["screen_name"] as? String) ?? name
+        let displayName = (core["name"] as? String) ?? (legacy["name"] as? String) ?? ""
+        let resolvedScreenName = (core["screen_name"] as? String) ?? (legacy["screen_name"] as? String) ?? ""
         var avatar: URL?
         if let avatarString = legacy["profile_image_url_https"] as? String {
             avatar = URL(string: avatarString.replacingOccurrences(of: "_normal", with: "_bigger"))
@@ -210,6 +220,52 @@ enum XClient {
             avatarURL: avatar,
             mediaCount: mediaCount
         )
+    }
+
+    // MARK: - フォロー中取得
+
+    struct FollowingPage {
+        var users: [XUser]
+        var nextCursor: String?
+    }
+
+    static func fetchFollowing(userId: String, cursor: String?) async throws -> FollowingPage {
+        var variables: [String: Any] = [
+            "userId": userId,
+            "count": 50,
+            "includePromotedContent": false,
+        ]
+        if let cursor { variables["cursor"] = cursor }
+        let json = try await fetchJSON(op: opFollowing, variables: variables)
+        guard let instructions = findInstructions(in: json) else {
+            throw XClientError.parseFailed("フォロー一覧のタイムラインが見つかりませんでした")
+        }
+        var users: [XUser] = []
+        var nextCursor: String?
+        var entries: [[String: Any]] = []
+        for instruction in instructions {
+            if let list = instruction["entries"] as? [[String: Any]] {
+                entries.append(contentsOf: list)
+            }
+            if let single = instruction["entry"] as? [String: Any] {
+                entries.append(single)
+            }
+        }
+        for entry in entries {
+            let entryId = entry["entryId"] as? String ?? ""
+            guard let content = entry["content"] as? [String: Any] else { continue }
+            if entryId.hasPrefix("cursor-bottom") || (content["cursorType"] as? String) == "Bottom" {
+                nextCursor = content["value"] as? String
+                continue
+            }
+            guard let itemContent = content["itemContent"] as? [String: Any],
+                  let userResults = itemContent["user_results"] as? [String: Any],
+                  let result = userResults["result"] as? [String: Any],
+                  (result["__typename"] as? String) == "User",
+                  let user = parseUserObject(result) else { continue }
+            users.append(user)
+        }
+        return FollowingPage(users: users, nextCursor: nextCursor)
     }
 
     // MARK: - メディア取得
