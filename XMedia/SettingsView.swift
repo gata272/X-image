@@ -7,10 +7,27 @@ struct SettingsView: View {
     @State private var showAuthToken = false
     @State private var showCt0 = false
     @State private var statusMessage: String?
+    @State private var showingLogin = false
+    @State private var configured = false
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Button {
+                        showingLogin = true
+                    } label: {
+                        Label("XにログインしてCookieを自動取得", systemImage: "person.crop.circle.badge.checkmark")
+                    }
+                    if configured {
+                        Text("Cookie登録済みです。ギャラリーで使えます。")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
+                } footer: {
+                    Text("アプリ内の画面でXにログインすると、Cookie（auth_token / ct0）を自動で取り込みます。PCは不要です。ログイン情報は x.com との通信にのみ使われます。")
+                }
+
                 Section {
                     cookieField(title: "auth_token", text: $authToken, show: $showAuthToken)
                     cookieField(title: "ct0", text: $ct0, show: $showCt0)
@@ -39,7 +56,7 @@ struct SettingsView: View {
                     Text("Cookieはこの端末のKeychainに保存され、送信先は x.com のみです。アカウント制限のリスクを避けるため、メインアカウントではなくサブアカウントのCookieを推奨します。")
                 }
 
-                Section("Cookieの取得方法（PCが必要です）") {
+                Section("Cookieの取得方法（手動の場合・PCが必要）") {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("1. PCのブラウザで x.com にログインする")
                         Text("2. F12キーで開発者ツールを開く")
@@ -63,6 +80,14 @@ struct SettingsView: View {
             .onAppear {
                 authToken = KeychainHelper.get("auth_token") ?? ""
                 ct0 = KeychainHelper.get("ct0") ?? ""
+                configured = XClient.isConfigured
+            }
+            .fullScreenCover(isPresented: $showingLogin, onDismiss: {
+                authToken = KeychainHelper.get("auth_token") ?? ""
+                ct0 = KeychainHelper.get("ct0") ?? ""
+                configured = XClient.isConfigured
+            }) {
+                XLoginView()
             }
         }
     }
