@@ -8,7 +8,7 @@ enum XClientError: LocalizedError {
     case rateLimited
     case userNotFound
     case httpError(Int)
-    case parseFailed
+    case parseFailed(String)
     case network(String)
     case server(String)
 
@@ -24,8 +24,8 @@ enum XClientError: LocalizedError {
             return "ユーザーが見つかりませんでした。ユーザー名を確認してください（鍵アカウントのメディアは、フォローしているアカウントのCookieでないと見られません）。"
         case .httpError(let code):
             return "サーバーエラー（HTTP \(code)）"
-        case .parseFailed:
-            return "応答の解析に失敗しました。Xの仕様が変更された可能性があります。"
+        case .parseFailed(let detail):
+            return "応答の解析に失敗しました。\(detail)" 
         case .server(let message):
             return "Xからの応答：\(message)"
         case .network(let message):
@@ -124,7 +124,7 @@ enum XClient {
             let data = try JSONSerialization.data(withJSONObject: value)
             return URLQueryItem(name: key, value: String(data: data, encoding: .utf8))
         }
-        guard let url = components.url else { throw XClientError.parseFailed }
+        guard let url = components.url else { throw XClientError.parseFailed("URLの組み立てに失敗しました") }
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
@@ -157,7 +157,7 @@ enum XClient {
             }
         }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw XClientError.parseFailed
+            throw XClientError.parseFailed("応答がJSONオブジェクトではありませんでした")
         }
         // GraphQLレベルのエラーが返ってきた場合は、その文面をそのまま出す
         if let errors = json["errors"] as? [[String: Any]],
@@ -219,6 +219,23 @@ enum XClient {
         var nextCursor: String?
     }
 
+    /// JSON内の "instructions" 配列を、場所を問わず再帰的に探す
+    private static func findInstructions(in object: Any) -> [[String: Any]]? {
+        if let dict = object as? [String: Any] {
+            if let instructions = dict["instructions"] as? [[String: Any]] {
+                return instructions
+            }
+            for value in dict.values {
+                if let found = findInstructions(in: value) { return found }
+            }
+        } else if let array = object as? [Any] {
+            for value in array {
+                if let found = findInstructions(in: value) { return found }
+            }
+        }
+        return nil
+    }
+
     static func fetchMedia(userId: String, cursor: String?) async throws -> MediaPage {
         var variables: [String: Any] = [
             "userId": userId,
@@ -235,13 +252,10 @@ enum XClient {
             variables: variables,
             fieldToggles: ["withArticlePlainText": false]
         )
-        guard let data = json["data"] as? [String: Any],
-              let user = data["user"] as? [String: Any],
-              let result = user["result"] as? [String: Any],
-              let timelineV2 = result["timeline_v2"] as? [String: Any],
-              let timeline = timelineV2["timeline"] as? [String: Any],
-              let instructions = timeline["instructions"] as? [[String: Any]] else {
-            throw XClientError.parseFailed
+        guard let instructions = findInstructions(in: json) else {
+            let resultKeys = (((json["data"] as? [String: Any])?["user"] as? [String: Any])?["result"] as? [String: Any])?
+                .keys.sorted().joined(separator: ",") ?? "なし"
+            throw XClientError.parseFailed("UserMediaのタイムラインが見つかりませんでした（resultのキー：\(resultKeys)）")
         }
 
         var items: [MediaItem] = []
@@ -254,15 +268,22 @@ enum XClient {
             if let single = instruction["entry"] as? [String: Any] {
                 entries.append(single)
             }
+            if let moduleItems = instruction["moduleItems"] as? [[String: Any]] {
+                for moduleItem in moduleItems {
+                    if let item = moduleItem["item"] as? [String: Any] {
+                        entries.append(["content": item])
+                    }
+                }
+            }
         }
         for entry in entries {
-            guard let entryId = entry["entryId"] as? String,
-                  let content = entry["content"] as? [String: Any] else { continue }
-            if entryId.hasPrefix("cursor-bottom") {
+            let entryId = entry["entryId"] as? String ?? ""
+            guard let content = entry["content"] as? [String: Any] else { continue }
+            if entryId.hasPrefix("cursor-bottom") || (content["cursorType"] as? String) == "Bottom" {
                 nextCursor = content["value"] as? String
                 continue
             }
-            guard entryId.hasPrefix("tweet-"),
+            guard entryId.hasPrefix("tweet-") || entryId.isEmpty,
                   let itemContent = content["itemContent"] as? [String: Any],
                   let tweetResults = itemContent["tweet_results"] as? [String: Any],
                   var tweet = tweetResults["result"] as? [String: Any] else { continue }
