@@ -93,6 +93,7 @@ struct GallerySelection: Identifiable {
 /// ユーザーヘッダー＋画像グリッド（ギャラリータブとフォロー中タブで共用）
 struct MediaGridView: View {
     @ObservedObject var model: GalleryViewModel
+    @EnvironmentObject private var favorites: FavoritesStore
     @State private var selection: GallerySelection?
 
     private let columns = [
@@ -120,6 +121,14 @@ struct MediaGridView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    Button {
+                        favorites.toggle(user)
+                    } label: {
+                        Image(systemName: favorites.contains(restId: user.restId) ? "star.fill" : "star")
+                            .font(.title3)
+                            .foregroundStyle(favorites.contains(restId: user.restId) ? .yellow : .secondary)
+                    }
+                    .accessibilityLabel("お気に入り")
                 }
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)

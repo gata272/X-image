@@ -81,6 +81,7 @@ final class FollowingViewModel: ObservableObject {
 
 struct FollowingView: View {
     @StateObject private var model = FollowingViewModel()
+    @EnvironmentObject private var favorites: FavoritesStore
     @State private var myUsername = ""
 
     var body: some View {
@@ -154,6 +155,23 @@ struct FollowingView: View {
                                     }
                                 }
                                 .padding(.vertical, 2)
+                            }
+                            .swipeActions(edge: .leading) {
+                                if favorites.contains(restId: user.restId) {
+                                    Button {
+                                        favorites.remove(restId: user.restId)
+                                    } label: {
+                                        Label("お気に入り解除", systemImage: "star.slash")
+                                    }
+                                    .tint(.gray)
+                                } else {
+                                    Button {
+                                        favorites.add(user)
+                                    } label: {
+                                        Label("お気に入り", systemImage: "star")
+                                    }
+                                    .tint(.yellow)
+                                }
                             }
                             .onAppear {
                                 if index >= model.users.count - 8 {
