@@ -10,6 +10,7 @@ enum XClientError: LocalizedError {
     case httpError(Int)
     case parseFailed
     case network(String)
+    case server(String)
 
     var errorDescription: String? {
         switch self {
@@ -25,6 +26,8 @@ enum XClientError: LocalizedError {
             return "サーバーエラー（HTTP \(code)）"
         case .parseFailed:
             return "応答の解析に失敗しました。Xの仕様が変更された可能性があります。"
+        case .server(let message):
+            return "Xからの応答：\(message)"
         case .network(let message):
             return "通信エラー：\(message)"
         }
@@ -41,6 +44,19 @@ enum XClient {
     /// GraphQLクエリID（Xのデプロイで変わることがある）
     private static let opUserByScreenName = "AMIBMjtxEEATh4z8V9GtRg/UserByScreenName"
     private static let opUserMedia = "iTSlWbsmD00dAE7Sk9xvIw/UserMedia"
+
+    /// UserByScreenName で使う feature フラグの上書き
+    private static let userFeatures: [String: Bool] = [
+        "highlights_tweets_tab_ui_enabled": true,
+        "hidden_profile_likes_enabled": true,
+        "creator_subscriptions_tweet_preview_api_enabled": true,
+        "hidden_profile_subscriptions_enabled": true,
+        "subscriptions_verification_info_verified_since_enabled": true,
+        "subscriptions_verification_info_is_identity_verified_enabled": false,
+        "responsive_web_twitter_article_notes_tab_enabled": false,
+        "subscriptions_feature_can_gift_premium": false,
+        "profile_label_improvements_pcf_label_in_post_enabled": false,
+    ]
 
     /// Web版Xのリクエストに付く feature フラグ一式
     private static let features: [String: Bool] = [
@@ -91,12 +107,16 @@ enum XClient {
         !(KeychainHelper.get("auth_token") ?? "").isEmpty && !(KeychainHelper.get("ct0") ?? "").isEmpty
     }
 
-    private static func makeRequest(op: String, variables: [String: Any], fieldToggles: [String: Any]? = nil) throws -> URLRequest {
+    private static func makeRequest(op: String, variables: [String: Any], fieldToggles: [String: Any]? = nil, featureOverrides: [String: Bool]? = nil) throws -> URLRequest {
         guard let authToken = KeychainHelper.get("auth_token"), !authToken.isEmpty,
               let ct0 = KeychainHelper.get("ct0"), !ct0.isEmpty else {
             throw XClientError.notConfigured
         }
-        var params: [String: Any] = ["variables": variables, "features": features]
+        var mergedFeatures = features
+        if let featureOverrides {
+            for (key, value) in featureOverrides { mergedFeatures[key] = value }
+        }
+        var params: [String: Any] = ["variables": variables, "features": mergedFeatures]
         if let fieldToggles { params["fieldToggles"] = fieldToggles }
 
         var components = URLComponents(string: "\(gqlBase)/\(op)")!
@@ -118,8 +138,8 @@ enum XClient {
         return request
     }
 
-    private static func fetchJSON(op: String, variables: [String: Any], fieldToggles: [String: Any]? = nil) async throws -> [String: Any] {
-        let request = try makeRequest(op: op, variables: variables, fieldToggles: fieldToggles)
+    private static func fetchJSON(op: String, variables: [String: Any], fieldToggles: [String: Any]? = nil, featureOverrides: [String: Bool]? = nil) async throws -> [String: Any] {
+        let request = try makeRequest(op: op, variables: variables, fieldToggles: fieldToggles, featureOverrides: featureOverrides)
         let data: Data
         let response: URLResponse
         do {
@@ -139,6 +159,13 @@ enum XClient {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw XClientError.parseFailed
         }
+        // GraphQLレベルのエラーが返ってきた場合は、その文面をそのまま出す
+        if let errors = json["errors"] as? [[String: Any]],
+           let first = errors.first,
+           let message = first["message"] as? String,
+           json["data"] == nil {
+            throw XClientError.server(message)
+        }
         return json
     }
 
@@ -148,25 +175,40 @@ enum XClient {
         let name = screenName.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "@", with: "")
         let json = try await fetchJSON(
             op: opUserByScreenName,
-            variables: ["screen_name": name, "withSafetyModeUserFields": true]
+            variables: ["screen_name": name, "withSafetyModeUserFields": true],
+            featureOverrides: userFeatures
         )
         guard let data = json["data"] as? [String: Any],
               let user = data["user"] as? [String: Any],
               let result = user["result"] as? [String: Any],
-              let restId = result["rest_id"] as? String,
-              let legacy = result["legacy"] as? [String: Any] else {
+              (result["__typename"] as? String) == "User",
+              let restId = result["rest_id"] as? String else {
             throw XClientError.userNotFound
         }
+        // 現在のXは legacy が null で、項目が core / avatar / tweet_counts 等に分かれている
+        let legacy = result["legacy"] as? [String: Any] ?? [:]
+        let core = result["core"] as? [String: Any] ?? [:]
+        let displayName = (core["name"] as? String) ?? (legacy["name"] as? String) ?? name
+        let resolvedScreenName = (core["screen_name"] as? String) ?? (legacy["screen_name"] as? String) ?? name
         var avatar: URL?
         if let avatarString = legacy["profile_image_url_https"] as? String {
             avatar = URL(string: avatarString.replacingOccurrences(of: "_normal", with: "_bigger"))
+        } else if let avatarDict = result["avatar"] as? [String: Any],
+                  let avatarString = avatarDict["image_url"] as? String {
+            avatar = URL(string: avatarString.replacingOccurrences(of: "_normal", with: "_bigger"))
+        }
+        var mediaCount = legacy["media_count"] as? Int ?? 0
+        if mediaCount == 0,
+           let tweetCounts = result["tweet_counts"] as? [String: Any],
+           let count = tweetCounts["media_tweets"] as? Int {
+            mediaCount = count
         }
         return XUser(
             restId: restId,
-            name: legacy["name"] as? String ?? name,
-            screenName: legacy["screen_name"] as? String ?? name,
+            name: displayName,
+            screenName: resolvedScreenName,
             avatarURL: avatar,
-            mediaCount: legacy["media_count"] as? Int ?? 0
+            mediaCount: mediaCount
         )
     }
 
@@ -228,8 +270,12 @@ enum XClient {
                let inner = tweet["tweet"] as? [String: Any] {
                 tweet = inner
             }
-            guard let legacy = tweet["legacy"] as? [String: Any] else { continue }
-            let tweetId = legacy["id_str"] as? String ?? ""
+            // 現在のXは legacy が null のことがあるため、最上位と legacy をマージして読む
+            var legacy = tweet["legacy"] as? [String: Any] ?? [:]
+            for (key, value) in tweet where legacy[key] == nil {
+                legacy[key] = value
+            }
+            let tweetId = (legacy["id_str"] as? String) ?? (tweet["rest_id"] as? String) ?? ""
             let createdAt = parseCreatedAt(legacy["created_at"] as? String)
             let mediaList = (legacy["extended_entities"] as? [String: Any])?["media"] as? [[String: Any]]
                 ?? (legacy["entities"] as? [String: Any])?["media"] as? [[String: Any]]
