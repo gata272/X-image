@@ -95,6 +95,11 @@ struct MediaGridView: View {
     @ObservedObject var model: GalleryViewModel
     @EnvironmentObject private var favorites: FavoritesStore
     @State private var selection: GallerySelection?
+    @State private var selecting = false
+    @State private var checkedIDs: Set<String> = []
+    @State private var saveProgress: (done: Int, total: Int)? = nil
+    @State private var saveTask: Task<Void, Never>? = nil
+    @State private var notice: String? = nil
 
     private let columns = [
         GridItem(.flexible(), spacing: 2),
@@ -106,13 +111,9 @@ struct MediaGridView: View {
         ScrollView {
             if let user = model.user {
                 HStack(spacing: 12) {
-                    AsyncImage(url: user.avatarURL) { image in
-                        image.resizable().scaledToFill()
-                    } placeholder: {
-                        Color.gray.opacity(0.3)
-                    }
-                    .frame(width: 48, height: 48)
-                    .clipShape(Circle())
+                    CachedImage(url: user.avatarURL)
+                        .frame(width: 48, height: 48)
+                        .clipShape(Circle())
                     VStack(alignment: .leading, spacing: 2) {
                         Text(user.name)
                             .font(.headline)
@@ -121,6 +122,19 @@ struct MediaGridView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    if !model.items.isEmpty {
+                        Button {
+                            selecting.toggle()
+                            if !selecting {
+                                checkedIDs = []
+                            }
+                        } label: {
+                            Image(systemName: selecting ? "checkmark.circle.fill" : "checkmark.circle")
+                                .font(.title3)
+                                .foregroundStyle(selecting ? Color.accentColor : .secondary)
+                        }
+                        .accessibilityLabel("複数選択")
+                    }
                     Button {
                         favorites.toggle(user)
                     } label: {
@@ -142,16 +156,29 @@ struct MediaGridView: View {
             LazyVGrid(columns: columns, spacing: 2) {
                 ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
                     Button {
-                        selection = GallerySelection(id: item.id)
-                    } label: {
-                        AsyncImage(url: item.thumbURL) { image in
-                            image.resizable().scaledToFill()
-                        } placeholder: {
-                            Color.gray.opacity(0.25)
+                        if selecting {
+                            if checkedIDs.contains(item.id) {
+                                checkedIDs.remove(item.id)
+                            } else {
+                                checkedIDs.insert(item.id)
+                            }
+                        } else {
+                            selection = GallerySelection(id: item.id)
                         }
-                        .frame(minWidth: 0, maxWidth: .infinity)
-                        .aspectRatio(1, contentMode: .fill)
-                        .clipped()
+                    } label: {
+                        CachedImage(url: item.thumbURL)
+                            .frame(minWidth: 0, maxWidth: .infinity)
+                            .aspectRatio(1, contentMode: .fill)
+                            .clipped()
+                            .overlay(alignment: .topTrailing) {
+                                if selecting {
+                                    Image(systemName: checkedIDs.contains(item.id) ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3)
+                                        .foregroundStyle(checkedIDs.contains(item.id) ? Color.accentColor : .white)
+                                        .shadow(radius: 2)
+                                        .padding(4)
+                                }
+                            }
                     }
                     .buttonStyle(.plain)
                     .onAppear {
@@ -166,6 +193,40 @@ struct MediaGridView: View {
                     .padding()
             }
         }
+        .safeAreaInset(edge: .bottom) {
+            if selecting {
+                HStack(spacing: 12) {
+                    if let progress = saveProgress {
+                        ProgressView()
+                        Text("保存中… \(progress.done)/\(progress.total)")
+                            .font(.subheadline)
+                        Spacer()
+                        Button("中止", role: .destructive) {
+                            saveTask?.cancel()
+                        }
+                    } else {
+                        Text("\(checkedIDs.count)件選択中")
+                            .font(.subheadline)
+                        Spacer()
+                        Button("すべて保存") {
+                            startBulkSave(model.items)
+                        }
+                        Button("選択を保存") {
+                            startBulkSave(model.items.filter { checkedIDs.contains($0.id) })
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(checkedIDs.isEmpty)
+                        Button("キャンセル") {
+                            selecting = false
+                            checkedIDs = []
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.bar)
+            }
+        }
         .alert("エラー", isPresented: Binding(
             get: { model.errorMessage != nil },
             set: { if !$0 { model.errorMessage = nil } }
@@ -174,8 +235,56 @@ struct MediaGridView: View {
         } message: {
             Text(model.errorMessage ?? "")
         }
+        .alert("保存", isPresented: Binding(
+            get: { notice != nil },
+            set: { if !$0 { notice = nil } }
+        )) {
+            Button("OK", role: .cancel) { notice = nil }
+        } message: {
+            Text(notice ?? "")
+        }
         .fullScreenCover(item: $selection) { sel in
-            MediaPagerView(items: model.items, initialId: sel.id)
+            MediaPagerView(model: model, initialId: sel.id)
+        }
+    }
+
+    /// まとめて保存（原寸をキャッシュ経由で取得し、1枚ずつ写真ライブラリへ）
+    private func startBulkSave(_ targets: [MediaItem]) {
+        guard !targets.isEmpty, saveTask == nil else { return }
+        saveProgress = (done: 0, total: targets.count)
+        saveTask = Task {
+            var done = 0
+            var failed = 0
+            for item in targets {
+                if Task.isCancelled { break }
+                guard let url = item.origURL else {
+                    failed += 1
+                    done += 1
+                    saveProgress = (done: done, total: targets.count)
+                    continue
+                }
+                do {
+                    let data = try await ImageCache.loadData(url)
+                    let ok = await PhotoSaver.save(data: data)
+                    if !ok { failed += 1 }
+                } catch {
+                    failed += 1
+                }
+                done += 1
+                saveProgress = (done: done, total: targets.count)
+            }
+            let wasCancelled = Task.isCancelled
+            saveTask = nil
+            saveProgress = nil
+            selecting = false
+            checkedIDs = []
+            if wasCancelled {
+                notice = "\(done)/\(targets.count)件まで保存して中止しました"
+            } else if failed == 0 {
+                notice = "\(done)件すべて保存しました"
+            } else {
+                notice = "\(done - failed)件を保存しました（\(failed)件失敗）"
+            }
         }
     }
 }

@@ -49,7 +49,8 @@ struct ZoomableImageView: UIViewRepresentable {
     }
 }
 
-/// ビューアの1ページ（原寸画像を読み込んで拡大表示）
+/// ビューアの1ページ（表示用サイズを読み込んで拡大表示）
+/// 表示は large サイズをキャッシュ経由で読み込み、原寸は保存・共有のときだけ取得する。
 struct MediaPageView: View {
     var item: MediaItem
     @State private var image: UIImage?
@@ -72,36 +73,45 @@ struct MediaPageView: View {
         .task(id: item.id) {
             image = nil
             failed = false
-            guard let url = item.origURL else {
-                failed = true
+            if let url = item.largeURL, let hit = ImageCache.cachedImage(for: url) {
+                image = hit
                 return
             }
             do {
-                let (data, _) = try await URLSession.shared.data(from: url)
-                if let loaded = UIImage(data: data) {
-                    image = loaded
+                if let url = item.largeURL {
+                    image = try await ImageCache.loadImage(url)
+                } else if let url = item.origURL {
+                    image = try await ImageCache.loadImage(url)
                 } else {
                     failed = true
                 }
             } catch {
-                failed = true
+                // large が取得できない場合は原寸で再試行する
+                if let url = item.origURL, let loaded = try? await ImageCache.loadImage(url) {
+                    image = loaded
+                } else {
+                    failed = true
+                }
             }
         }
     }
 }
 
 /// 拡大ビューア：左右スワイプで画像を移動、ピンチで拡大・スクロール
+/// ViewModelを直接参照するので、末尾近くでは自動で追加読み込みされ、続きを見ることができる。
 struct MediaPagerView: View {
-    var items: [MediaItem]
+    @ObservedObject var model: GalleryViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var currentId: String
     @State private var isSaving = false
     @State private var savedMessage: String?
 
-    init(items: [MediaItem], initialId: String) {
-        self.items = items
+    init(model: GalleryViewModel, initialId: String) {
+        _model = ObservedObject(wrappedValue: model)
         _currentId = State(initialValue: initialId)
     }
+
+    private var items: [MediaItem] { model.items }
 
     private var current: MediaItem? {
         items.first { $0.id == currentId } ?? items.first
@@ -120,6 +130,10 @@ struct MediaPagerView: View {
                 .background(Color.black)
                 .onChange(of: currentId) { _ in
                     savedMessage = nil
+                    if let idx = items.firstIndex(where: { $0.id == currentId }),
+                       idx >= items.count - 3 {
+                        Task { await model.loadMore() }
+                    }
                 }
 
                 if let item = current {
@@ -182,7 +196,7 @@ struct MediaPagerView: View {
         isSaving = true
         savedMessage = nil
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
+            let data = try await ImageCache.loadData(url)
             let ok = await PhotoSaver.save(data: data)
             savedMessage = ok ? "写真ライブラリに保存しました" : "保存に失敗しました（写真へのアクセス許可を確認してください）"
         } catch {
